@@ -215,7 +215,7 @@ const CONFIG = {
 
 let db=null;
 const SESSION={pin:null,id:null,nombre:null,rol:null};
-const STATE={usuarios:[],tareas:[],cierres:[],prorrogas:[],procesos:[],proyCierre:[],rutinas:[],proyectos:[],proysol:[]};
+const STATE={usuarios:[],usuariosTodos:[],tareas:[],cierres:[],prorrogas:[],procesos:[],proyCierre:[],rutinas:[],proyectos:[],proysol:[]};
 let expandedProy=new Set();
 let proyFiltro='';
 let proyCat='';   // filtro de clasificacion desde el Dashboard (enproceso/concluido/sincomenzar/cancelado/riesgo/'')
@@ -311,7 +311,7 @@ async function loadData(){
   const filtroTareas = 'and(fecha.gte.'+mesIni+',fecha.lte.'+mesFin+'),fecha.gte.'+semIni+',estado.in.(vencida,prorroga_solicitada)';
 
   const [usuarios,tareas,cierres,prorrogas,procesos,proyCierre,rutinas,proyectos,proysol]=await Promise.all([
-    db.from('gpr2_usuarios_publico').select('*').eq('activo',true),
+    db.from('gpr2_usuarios_publico').select('*'),
     fetchPaged(()=>db.from('gpr2_tareas').select('*').eq('activo',true).or(filtroTareas)),
     fetchPaged(()=>db.from('gpr2_cierre_dia').select('*')),
     db.from('gpr2_prorrogas').select('*').eq('estado','pendiente'),
@@ -323,7 +323,8 @@ async function loadData(){
   ]);
   for(const r of [usuarios,tareas,cierres,prorrogas,procesos,proyCierre,rutinas,proyectos]) if(r.error) throw r.error;
   STATE.proysol=proysol.data||[];
-  STATE.usuarios=usuarios.data||[];
+  STATE.usuariosTodos=usuarios.data||[];
+  STATE.usuarios=STATE.usuariosTodos.filter(u=>u.activo!==false);
   STATE.tareas=tareas.data||[];
   STATE.cierres=cierres.data||[];
   STATE.prorrogas=prorrogas.data||[];
@@ -780,13 +781,19 @@ function viewProyectos(){
    VISTA: USUARIOS (solo Direccion)
    ===================================================================== */
 function viewUsuarios(){
+  const lista=(STATE.usuariosTodos&&STATE.usuariosTodos.length?STATE.usuariosTodos:STATE.usuarios);
   let h='<div class="card"><div class="chead"><div class="t"><small>Administración</small>Usuarios del Gestor</div>'+
     '<button class="act gold" data-newuser="1">+ Agregar usuario</button></div>'+
-    '<table class="grid"><thead><tr><th>Nombre</th><th>Rol</th><th>Vínculo efp_personas</th></tr></thead><tbody>';
-  STATE.usuarios.slice().sort((a,b)=>a.id-b.id).forEach(u=>{
-    h+='<tr><td><span class="nm">'+esc(u.nombre)+'</span></td><td>'+rolLabel(u.rol)+'</td><td>'+(u.efp_persona_id==null?'—':('#'+u.efp_persona_id))+'</td></tr>';
+    '<table class="grid"><thead><tr><th>Nombre</th><th>Rol</th><th>Estado</th><th>Vínculo efp_personas</th><th></th></tr></thead><tbody>';
+  lista.slice().sort((a,b)=>a.id-b.id).forEach(u=>{
+    const act=u.activo!==false;
+    h+='<tr'+(act?'':' style="opacity:.55"')+'><td><span class="nm">'+esc(u.nombre)+'</span></td>'+
+       '<td>'+rolLabel(u.rol)+'</td>'+
+       '<td>'+(act?'<span style="color:var(--ok);font-size:12px;font-weight:700">Activo</span>':'<span style="color:var(--muted);font-size:12px;font-weight:700">Baja</span>')+'</td>'+
+       '<td>'+(u.efp_persona_id==null?'—':('#'+u.efp_persona_id))+'</td>'+
+       '<td><button class="act ghost sm" data-edituser="'+u.id+'">Editar</button></td></tr>';
   });
-  h+='</tbody></table></div>';
+  h+='</tbody></table><div class="foot" style="font-family:Arial;font-size:11px;padding:8px 20px">Editar: renombra, cambia rol, da de baja/alta o cambia el PIN. (Dar de baja impide el acceso; las rutinas del puesto se gestionan aparte.)</div></div>';
   return h;
 }
 
@@ -837,6 +844,7 @@ function bindViewEvents(){
   v.querySelectorAll('[data-decidirpc]').forEach(el=>el.addEventListener('click',e=>decidirPC(+e.target.dataset.decidirpc, e.target.dataset.ap==='1')));
   // agregar usuario
   const nu=v.querySelector('[data-newuser]'); if(nu) nu.addEventListener('click',modalCrearUsuario);
+  v.querySelectorAll('[data-edituser]').forEach(el=>el.addEventListener('click',e=>modalEditarUsuario(+e.currentTarget.dataset.edituser)));
 }
 
 /* =====================================================================
@@ -1276,6 +1284,28 @@ function modalCrearUsuario(){
       const r=await db.rpc('gpr2_crear_usuario',{p_pin_direccion:SESSION.pin,p_nombre:v.nombre.trim(),p_rol:v.rol,p_pin_nuevo:v.pin.trim(),p_efp_persona_id:efp});
       if(r.error) throw r.error;
       await refrescar(); toast('Usuario creado ✓','ok');
+    }
+  });
+}
+
+function modalEditarUsuario(uid){
+  const u=(STATE.usuariosTodos&&STATE.usuariosTodos.length?STATE.usuariosTodos:STATE.usuarios).find(x=>x.id===uid);
+  if(!u){ toast('Usuario no encontrado','err'); return; }
+  openModal({
+    title:'Editar usuario',
+    desc:'Renombra, cambia rol, da de baja/alta o cambia el PIN. Deja el PIN vacío para no cambiarlo.',
+    fields:[
+      {key:'nombre',label:'Nombre',type:'text',value:u.nombre||''},
+      {key:'rol',label:'Rol',type:'select',value:u.rol||'colaborador',options:[{v:'colaborador',t:'Colaborador'},{v:'admin',t:'Admin'},{v:'direccion',t:'Dirección'}]},
+      {key:'activo',label:'Activo (desmarca para dar de baja)',type:'checkbox',value:u.activo!==false},
+      {key:'pin',label:'Nuevo PIN (opcional)',type:'text',ph:'Dejar vacío para no cambiarlo'}
+    ],
+    ok:'Guardar cambios',
+    onSubmit:async(v)=>{
+      if(!v.nombre.trim()) throw new Error('Escribe el nombre');
+      const r=await db.rpc('gpr2_editar_usuario',{p_pin_direccion:SESSION.pin,p_usuario_id:uid,p_nombre:v.nombre.trim(),p_rol:v.rol,p_activo:!!v.activo,p_pin_nuevo:(v.pin||'').trim()||null});
+      if(r.error) throw r.error;
+      await refrescar(); toast('Usuario actualizado ✓','ok');
     }
   });
 }
